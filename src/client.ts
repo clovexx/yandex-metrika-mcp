@@ -2,10 +2,25 @@ const API_BASE = 'https://api-metrika.yandex.net';
 const API_MANAGMENT = 'management/v1';
 const API_REPORTS = 'stat/v1/data';
 
+const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+const CURRENCY_CODE = /^[A-Z]{3}$/;
+
 interface ClientConfig {
   timeout?: number;
   retries?: number;
   retryDelay?: number;
+}
+
+export class YandexMetrikaError extends Error {
+  readonly status: number;
+  readonly retryAfterMs?: number;
+
+  constructor(message: string, status: number, retryAfterMs?: number) {
+    super(message);
+    this.name = 'YandexMetrikaError';
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
 }
 
 export class YandexMetrikaClient {
@@ -41,27 +56,52 @@ export class YandexMetrikaClient {
 
       if (!response.ok) {
         const errorText = await response.text();
-        throw new Error(
-          `Yandex Metrika error ${response.status}: ${errorText}`
+        throw new YandexMetrikaError(
+          `Yandex Metrika error ${response.status}: ${errorText}`,
+          response.status,
+          this.parseRetryAfter(response.headers.get('retry-after'))
         );
       }
 
       return response.json();
     } catch (error) {
       if (attempt < this.config.retries && this.isRetryableError(error)) {
-        await this.delay(this.config.retryDelay * attempt);
+        await this.delay(this.retryDelay(error, attempt));
         return this.makeRequest<T>(url, attempt + 1);
       }
       throw error;
     }
   }
 
+  private retryDelay(error: unknown, attempt: number): number {
+    if (error instanceof YandexMetrikaError && error.retryAfterMs !== undefined) {
+      return error.retryAfterMs;
+    }
+    return this.config.retryDelay * attempt;
+  }
+
+  private parseRetryAfter(value: string | null): number | undefined {
+    if (!value) {
+      return undefined;
+    }
+
+    const seconds = Number(value);
+    if (Number.isFinite(seconds)) {
+      return Math.max(0, seconds * 1000);
+    }
+
+    const date = Date.parse(value);
+    if (!Number.isNaN(date)) {
+      return Math.max(0, date - Date.now());
+    }
+
+    return undefined;
+  }
+
   private isRetryableError(error: any): boolean {
     return (
-      error.name === 'AbortError' ||
-      (error.message && error.message.includes('500')) ||
-      (error.message && error.message.includes('502')) ||
-      (error.message && error.message.includes('503'))
+      error?.name === 'AbortError' ||
+      (error instanceof YandexMetrikaError && RETRYABLE_STATUSES.has(error.status))
     );
   }
 
@@ -96,8 +136,9 @@ export class YandexMetrikaClient {
       throw new Error('dateTo must be in YYYY-MM-DD format');
     }
 
-    const url = `${API_BASE}/${API_REPORTS}?ids=${counterId}&metrics=ym:s:visits`;
-    // const url = `${API_BASE}/${API_REPORTS}?ids=${counterId}&metrics=ym:s:visits&date1=${dateFrom}&date2=${dateTo}`;
+    let url = `${API_BASE}/${API_REPORTS}?ids=${counterId}&metrics=ym:s:visits`;
+    if (dateFrom) url += `&date1=${dateFrom}`;
+    if (dateTo) url += `&date2=${dateTo}`;
     return this.makeRequest(url);
   }
 
@@ -275,7 +316,7 @@ export class YandexMetrikaClient {
       throw new Error('Counter ID must be a non-empty string');
     }
 
-    let url = `${API_BASE}/${API_REPORTS}?dimensions=ym:s:URLPath&metrics=ym:s:pageviews,ym:s:bounceRate,ym:s:avgVisitDurationSeconds&id=${counterId}`;
+    let url = `${API_BASE}/${API_REPORTS}?dimensions=ym:s:startURLPath&metrics=ym:s:pageviews,ym:s:bounceRate,ym:s:avgVisitDurationSeconds&id=${counterId}`;
     if (dateFrom) url += `&date1=${dateFrom}`;
     if (dateTo) url += `&date2=${dateTo}`;
     
@@ -397,7 +438,12 @@ export class YandexMetrikaClient {
       throw new Error('Counter ID must be a non-empty string');
     }
 
-    let url = `${API_BASE}/${API_REPORTS}?dimensions=ym:s:productCategory,ym:s:regionCountry,ym:s:regionCity&metrics=ym:s:ecommercePurchases,ym:s:ecommerce${currency}ConvertedRevenue&id=${counterId}`;
+    currency = currency.toUpperCase();
+    if (!CURRENCY_CODE.test(currency)) {
+      throw new Error('currency must be a three-letter code, e.g. RUB');
+    }
+
+    let url = `${API_BASE}/${API_REPORTS}?dimensions=ym:s:productCategoryLevel1,ym:s:regionCountry,ym:s:regionCity&metrics=ym:s:ecommercePurchases,ym:s:ecommerce${currency}ConvertedRevenue&id=${counterId}`;
     if (dateFrom) url += `&date1=${dateFrom}`;
     if (dateTo) url += `&date2=${dateTo}`;
     
@@ -414,7 +460,7 @@ export class YandexMetrikaClient {
       throw new Error('Counter ID must be a non-empty string');
     }
 
-    let url = `${API_BASE}/${API_REPORTS}?dimensions=ym:s:trafficSource,ym:s:landingPage&metrics=ym:s:visits,ym:s:goal${goalId}conversionRate&id=${counterId}`;
+    let url = `${API_BASE}/${API_REPORTS}?dimensions=ym:s:trafficSource,ym:s:startURLPath&metrics=ym:s:visits,ym:s:goal${goalId}conversionRate&id=${counterId}`;
     if (dateFrom) url += `&date1=${dateFrom}`;
     if (dateTo) url += `&date2=${dateTo}`;
     
